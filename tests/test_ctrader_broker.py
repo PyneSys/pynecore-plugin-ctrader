@@ -2597,6 +2597,430 @@ def __test_bracket_matches_reads_the_protection_the_position_holds__():
         held={}, status=_model.ProtoOAPositionStatus.POSITION_STATUS_CLOSED)
 
 
+def __test_amend_bracket_on_a_vanished_position_reports_nothing_written__():
+    """An amend the venue answers ``POSITION_NOT_FOUND`` wrote nothing: it
+    returns ``False``, so the core records no protection on the leg id."""
+    broker = _FakeBroker()
+    broker._raise_on_dispatch = _position_not_found_reject()
+    written = asyncio.run(broker.amend_bracket(
+        "EURUSD", "3", side="sell", tp_price=1.30, sl_price=1.10,
+        trail_offset=None, qty=1.0, coid="coid-gone",
+    ))
+    assert written is False
+
+
+def __test_amend_bracket_clear_of_a_vanished_position_reports_nothing_written__():
+    """A clear of a position the snapshot no longer lists, or one the clear
+    amend answers ``POSITION_NOT_FOUND``, wrote nothing: ``False``."""
+    absent = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[]))
+    assert asyncio.run(absent.amend_bracket(
+        "EURUSD", "3", side="sell", tp_price=None, sl_price=None,
+        trail_offset=None, qty=1.0, coid="coid-clear-absent",
+    )) is False
+    position = _model.ProtoOAPosition(
+        positionId=3,
+        positionStatus=_model.ProtoOAPositionStatus.POSITION_STATUS_OPEN,
+        stopLoss=1.1,
+        tradeData=_model.ProtoOATradeData(
+            symbolId=1,
+            volume=1000,
+            tradeSide=_model.ProtoOATradeSide.BUY,
+        ),
+    )
+    racing = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[position]))
+    racing._raise_on_dispatch = _position_not_found_reject()
+    assert asyncio.run(racing.amend_bracket(
+        "EURUSD", "3", side="sell", tp_price=None, sl_price=None,
+        trail_offset=None, qty=1.0, coid="coid-clear-racing",
+    )) is False
+
+
+def __test_amend_bracket_confirmed_write_reports_written__():
+    """A landed amend or clear is a plain confirmation (``None``), never ``False``."""
+    broker = _FakeBroker()
+    assert asyncio.run(broker.amend_bracket(
+        "EURUSD", "3", side="sell", tp_price=1.30, sl_price=1.10,
+        trail_offset=None, qty=1.0, coid="coid-b",
+    )) is None
+    position = _model.ProtoOAPosition(
+        positionId=3,
+        positionStatus=_model.ProtoOAPositionStatus.POSITION_STATUS_OPEN,
+        stopLoss=1.1,
+        tradeData=_model.ProtoOATradeData(
+            symbolId=1,
+            volume=1000,
+            tradeSide=_model.ProtoOATradeSide.BUY,
+        ),
+    )
+    clearing = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[position]))
+    assert asyncio.run(clearing.amend_bracket(
+        "EURUSD", "3", side="sell", tp_price=None, sl_price=None,
+        trail_offset=None, qty=1.0, coid="coid-clear",
+    )) is None
+
+
+def __test_amend_bracket_trail_only_before_the_first_quote_is_written_once_quoted__():
+    """Before the first quote a position already carrying trail-only
+    protection is left untouched, but the snapshot does not prove the
+    requested trailing distance: the amend reports ``False`` (nothing
+    confirmed) without a write, every time it is asked. Once a quote is known
+    the same amend writes the anchored trailing stop and confirms it."""
+    position = _model.ProtoOAPosition(
+        positionId=3,
+        positionStatus=_model.ProtoOAPositionStatus.POSITION_STATUS_OPEN,
+        stopLoss=1.1,
+        trailingStopLoss=True,
+        tradeData=_model.ProtoOATradeData(
+            symbolId=1,
+            volume=1000,
+            tradeSide=_model.ProtoOATradeSide.BUY,
+        ),
+    )
+    broker = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[position]))
+    broker._last_bid = None
+
+    def amend():
+        return asyncio.run(broker.amend_bracket(
+            "EURUSD", "3", side="sell", tp_price=None, sl_price=None,
+            trail_offset=0.002, qty=1.0, coid="coid-trail",
+        ))
+
+    assert amend() is False
+    assert amend() is False
+    assert broker.sent == []
+
+    broker._last_bid = 1.2
+    assert amend() is None
+    assert len(broker.sent) == 1
+    req = broker.sent[0]
+    assert req.trailingStopLoss is True
+    assert req.stopLoss == pytest.approx(1.198)
+
+
+def _trailing_position(stop: float, *, side, tp: float | None = None):
+    position = _model.ProtoOAPosition(
+        positionId=3,
+        positionStatus=_model.ProtoOAPositionStatus.POSITION_STATUS_OPEN,
+        stopLoss=stop,
+        trailingStopLoss=True,
+        tradeData=_model.ProtoOATradeData(symbolId=1, volume=1000, tradeSide=side),
+    )
+    if tp is not None:
+        position.takeProfit = tp
+    return position
+
+
+def __test_amend_bracket_never_loosens_a_ratcheted_trailing_stop__():
+    """A trail-only re-assertion on a long whose trailing stop the venue has
+    already ratcheted above ``bid - trail_offset`` writes nothing and confirms
+    nothing (``False``): re-anchoring at the bid would give back protection.
+    Once the bid makes the anchor reach the held stop, the write goes out."""
+    position = _trailing_position(1.1990, side=_model.ProtoOATradeSide.BUY)
+    broker = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[position]))
+
+    def amend():
+        return asyncio.run(broker.amend_bracket(
+            "EURUSD", "3", side="sell", tp_price=None, sl_price=None,
+            trail_offset=0.002, qty=1.0, coid="coid-trail",
+        ))
+
+    broker._last_bid = 1.2000
+    assert amend() is False
+    assert broker.sent == []
+
+    broker._last_bid = 1.2015
+    assert amend() is None
+    assert len(broker.sent) == 1
+    assert broker.sent[0].stopLoss == pytest.approx(1.1995)
+    assert broker.sent[0].trailingStopLoss is True
+
+
+def __test_amend_bracket_never_loosens_a_ratcheted_short_trailing_stop__():
+    """The short mirror: a buy-exit trailing stop already ratcheted below
+    ``ask + trail_offset`` is kept without a write."""
+    position = _trailing_position(1.2010, side=_model.ProtoOATradeSide.SELL)
+    broker = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[position]))
+    broker._last_bid = 1.1998
+    broker._ask_bar = (1.2000, 1.2000, 1.2000, 1.2000)
+
+    assert asyncio.run(broker.amend_bracket(
+        "EURUSD", "3", side="buy", tp_price=None, sl_price=None,
+        trail_offset=0.002, qty=1.0, coid="coid-trail",
+    )) is False
+    assert broker.sent == []
+
+
+def __test_amend_bracket_with_a_new_take_profit_keeps_a_ratcheted_trailing_stop__():
+    """A changed take-profit is written, but over a trailing stop the venue
+    has ratcheted past ``bid - trail_offset`` the write carries the held stop
+    instead of the looser anchor. The requested trailing distance is not
+    established by that write, so it confirms nothing (``False``)."""
+    position = _trailing_position(1.1990, side=_model.ProtoOATradeSide.BUY, tp=1.3)
+    broker = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[position]))
+    broker._last_bid = 1.2000
+
+    assert asyncio.run(broker.amend_bracket(
+        "EURUSD", "3", side="sell", tp_price=1.4, sl_price=None,
+        trail_offset=0.002, qty=1.0, coid="coid-trail-tp",
+    )) is False
+    assert len(broker.sent) == 1
+    req = broker.sent[0]
+    assert req.takeProfit == pytest.approx(1.4)
+    assert req.stopLoss == pytest.approx(1.1990)
+    assert req.trailingStopLoss is True
+
+
+def __test_amend_bracket_removing_the_take_profit_keeps_a_ratcheted_trailing_stop__():
+    """A removed take-profit is a changed one too: the held trailing stop is
+    carried, and the write confirms nothing."""
+    position = _trailing_position(1.1990, side=_model.ProtoOATradeSide.BUY, tp=1.3)
+    broker = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[position]))
+    broker._last_bid = 1.2000
+
+    assert asyncio.run(broker.amend_bracket(
+        "EURUSD", "3", side="sell", tp_price=None, sl_price=None,
+        trail_offset=0.002, qty=1.0, coid="coid-trail-no-tp",
+    )) is False
+    assert len(broker.sent) == 1
+    req = broker.sent[0]
+    assert not req.HasField('takeProfit')
+    assert req.stopLoss == pytest.approx(1.1990)
+    assert req.trailingStopLoss is True
+
+
+def __test_amend_bracket_new_take_profit_before_the_first_quote_keeps_the_trailing_stop__():
+    """Without a quote there is no anchor: a take-profit change over a held
+    trailing stop carries that stop rather than send a trailing flag with no
+    stop, and confirms nothing."""
+    position = _trailing_position(1.1990, side=_model.ProtoOATradeSide.BUY, tp=1.3)
+    broker = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[position]))
+    broker._last_bid = None
+
+    assert asyncio.run(broker.amend_bracket(
+        "EURUSD", "3", side="sell", tp_price=1.4, sl_price=None,
+        trail_offset=0.002, qty=1.0, coid="coid-trail-tp-unquoted",
+    )) is False
+    assert len(broker.sent) == 1
+    assert broker.sent[0].stopLoss == pytest.approx(1.1990)
+    assert broker.sent[0].takeProfit == pytest.approx(1.4)
+
+
+def __test_amend_bracket_with_a_new_take_profit_and_a_tighter_anchor_is_confirmed__():
+    """An anchor at or past the held trailing stop is written as asked with
+    the new take-profit: the write establishes the requested distance."""
+    position = _trailing_position(1.1990, side=_model.ProtoOATradeSide.BUY, tp=1.3)
+    broker = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[position]))
+    broker._last_bid = 1.2015
+
+    assert asyncio.run(broker.amend_bracket(
+        "EURUSD", "3", side="sell", tp_price=1.4, sl_price=None,
+        trail_offset=0.002, qty=1.0, coid="coid-trail-tp-tight",
+    )) is None
+    assert len(broker.sent) == 1
+    assert broker.sent[0].stopLoss == pytest.approx(1.1995)
+    assert broker.sent[0].takeProfit == pytest.approx(1.4)
+
+
+class _QuoteMovingBroker(_FakeBroker):
+    """A fake whose quote changes while the reconcile request is in flight."""
+
+    def __init__(self, *, reconcile, bid_during_reconcile):
+        super().__init__(reconcile=reconcile)
+        self._bid_during_reconcile = bid_during_reconcile
+
+    async def _reconcile(self):
+        self._last_bid = self._bid_during_reconcile
+        return await super()._reconcile()
+
+
+def __test_amend_bracket_checks_the_anchor_it_sends_when_the_bid_drops_mid_reconcile__():
+    """The quote can move while the held stop is read. The anchor checked
+    against the held trailing stop is the one written: a bid that drops
+    during the read makes the anchor looser than the held stop, so it is not
+    sent and nothing is confirmed."""
+    position = _trailing_position(1.1990, side=_model.ProtoOATradeSide.BUY)
+    broker = _QuoteMovingBroker(
+        reconcile=_oa.ProtoOAReconcileRes(position=[position]), bid_during_reconcile=1.2000)
+    broker._last_bid = 1.2020
+
+    assert asyncio.run(broker.amend_bracket(
+        "EURUSD", "3", side="sell", tp_price=None, sl_price=None,
+        trail_offset=0.002, qty=1.0, coid="coid-trail-moving",
+    )) is False
+    assert broker.sent == []
+
+
+def __test_amend_bracket_keeps_the_held_stop_when_the_bid_resets_mid_reconcile__():
+    """A bar boundary that resets the bid during the held-stop read leaves no
+    anchor: a take-profit change carries the held trailing stop instead of a
+    trailing flag with no level, and confirms nothing."""
+    position = _trailing_position(1.1990, side=_model.ProtoOATradeSide.BUY, tp=1.3)
+    broker = _QuoteMovingBroker(
+        reconcile=_oa.ProtoOAReconcileRes(position=[position]), bid_during_reconcile=None)
+    broker._last_bid = 1.2020
+
+    assert asyncio.run(broker.amend_bracket(
+        "EURUSD", "3", side="sell", tp_price=1.4, sl_price=None,
+        trail_offset=0.002, qty=1.0, coid="coid-trail-reset",
+    )) is False
+    assert len(broker.sent) == 1
+    assert broker.sent[0].stopLoss == pytest.approx(1.1990)
+    assert broker.sent[0].takeProfit == pytest.approx(1.4)
+    assert broker.sent[0].trailingStopLoss is True
+
+
+def __test_amend_bracket_short_trail_over_a_fixed_stop_waits_for_the_ask__():
+    """A bar boundary resets both quote accumulators, and a spot event can
+    carry the bid alone. A short (buy-exit) trail-only write over a fixed
+    stop without a known ask has no anchor: it is not sent (the stop would
+    be dropped for a trailing flag with no level) and confirms nothing.
+    Once the ask is known, the anchored write goes out and is confirmed."""
+    position = _model.ProtoOAPosition(
+        positionId=3,
+        positionStatus=_model.ProtoOAPositionStatus.POSITION_STATUS_OPEN,
+        stopLoss=1.2050,
+        tradeData=_model.ProtoOATradeData(
+            symbolId=1, volume=1000, tradeSide=_model.ProtoOATradeSide.SELL),
+    )
+    broker = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[position]))
+    broker._last_bid = 1.2000
+    broker._ask_bar = None
+
+    def amend():
+        return asyncio.run(broker.amend_bracket(
+            "EURUSD", "3", side="buy", tp_price=None, sl_price=None,
+            trail_offset=0.002, qty=1.0, coid="coid-short-trail-fixed",
+        ))
+
+    assert amend() is False
+    assert broker.sent == []
+
+    broker._ask_bar = (1.2003, 1.2003, 1.2003, 1.2003)
+    assert amend() is None
+    assert len(broker.sent) == 1
+    assert broker.sent[0].stopLoss == pytest.approx(1.2023)
+    assert broker.sent[0].trailingStopLoss is True
+
+
+def __test_amend_bracket_unanchored_trail_on_a_bare_position_confirms_nothing__():
+    """A position without a stop gets the bare trailing flag at once (the
+    venue seeds its stop), but the requested distance was never sent: the
+    write confirms nothing, so the core writes the leg again once quoted."""
+    position = _model.ProtoOAPosition(
+        positionId=3,
+        positionStatus=_model.ProtoOAPositionStatus.POSITION_STATUS_OPEN,
+        tradeData=_model.ProtoOATradeData(
+            symbolId=1, volume=1000, tradeSide=_model.ProtoOATradeSide.SELL),
+    )
+    broker = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[position]))
+    broker._last_bid = 1.2000
+    broker._ask_bar = None
+
+    assert asyncio.run(broker.amend_bracket(
+        "EURUSD", "3", side="buy", tp_price=None, sl_price=None,
+        trail_offset=0.002, qty=1.0, coid="coid-short-trail-bare",
+    )) is False
+    assert len(broker.sent) == 1
+    assert broker.sent[0].trailingStopLoss is True
+    assert not broker.sent[0].HasField('stopLoss')
+
+
+def __test_short_trailing_anchor_is_taken_from_the_ask__():
+    """A buy-exit (short) trailing stop triggers on the ask, so its anchor is
+    ``ask + trail_offset``; a bid-based anchor would shrink the distance by
+    the spread."""
+    broker = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[]))
+    broker._last_bid = 1.2000
+    broker._ask_bar = (1.2003, 1.2003, 1.2003, 1.2003)
+
+    asyncio.run(broker.amend_bracket(
+        "EURUSD", "3", side="buy", tp_price=None, sl_price=None,
+        trail_offset=0.002, qty=1.0, coid="coid-short-trail",
+    ))
+
+    assert len(broker.sent) == 1
+    assert broker.sent[0].stopLoss == pytest.approx(1.2023)
+
+
+def __test_netting_take_profit_change_without_the_ask_keeps_the_short_trailing_stop__():
+    """NETTING writes the exit straight through ``modify_exit``. A bar
+    boundary can leave the bid known and the ask not: a take-profit change of
+    a short trailing exit carries the held trailing stop instead of a
+    trailing flag with no level, which would drop that stop."""
+    position = _trailing_position(1.2010, side=_model.ProtoOATradeSide.SELL, tp=1.1)
+    broker = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[position]))
+    broker._last_bid = 1.2000
+    broker._ask_bar = None
+    old = ExitIntent(pine_id="Exit", from_entry="S", symbol="EURUSD", side="buy",
+                     qty=10.0, tp_price=1.1, trail_offset=0.002)
+    new = replace(old, tp_price=1.05)
+
+    asyncio.run(broker.modify_exit(_envelope(old), _envelope(new, run_tag="cd34")))
+
+    assert len(broker.sent) == 1
+    req = broker.sent[0]
+    assert req.stopLoss == pytest.approx(1.2010)
+    assert req.takeProfit == pytest.approx(1.05)
+    assert req.trailingStopLoss is True
+
+
+def __test_netting_trailing_modify_never_loosens_a_ratcheted_trailing_stop__():
+    """A NETTING trail write over a trailing stop the venue has ratcheted
+    past ``bid - trail_offset`` carries the held stop, never the looser
+    anchor."""
+    position = _trailing_position(1.1990, side=_model.ProtoOATradeSide.BUY, tp=1.3)
+    broker = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[position]))
+    broker._last_bid = 1.2000
+    old = ExitIntent(pine_id="Exit", from_entry="L", symbol="EURUSD", side="sell",
+                     qty=10.0, tp_price=1.3, trail_offset=0.002)
+    new = replace(old, tp_price=1.4)
+
+    asyncio.run(broker.modify_exit(_envelope(old), _envelope(new, run_tag="cd34")))
+
+    assert len(broker.sent) == 1
+    assert broker.sent[0].stopLoss == pytest.approx(1.1990)
+    assert broker.sent[0].takeProfit == pytest.approx(1.4)
+
+
+def __test_netting_trailing_modify_with_a_tighter_anchor_writes_the_anchor__():
+    """An anchor at or past the held trailing stop goes out as asked."""
+    position = _trailing_position(1.1990, side=_model.ProtoOATradeSide.BUY, tp=1.3)
+    broker = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[position]))
+    broker._last_bid = 1.2015
+    old = ExitIntent(pine_id="Exit", from_entry="L", symbol="EURUSD", side="sell",
+                     qty=10.0, tp_price=1.3, trail_offset=0.002)
+    new = replace(old, tp_price=1.4)
+
+    asyncio.run(broker.modify_exit(_envelope(old), _envelope(new, run_tag="cd34")))
+
+    assert len(broker.sent) == 1
+    assert broker.sent[0].stopLoss == pytest.approx(1.1995)
+
+
+def __test_netting_trailing_attach_without_a_quote_keeps_the_held_stop__():
+    """A NETTING trail-only attach over a position that already holds a stop
+    (the fail-safe's, say) anchors at that stop when the exit side's quote is
+    unknown, rather than replace it with a trailing flag with no level."""
+    position = _model.ProtoOAPosition(
+        positionId=3,
+        positionStatus=_model.ProtoOAPositionStatus.POSITION_STATUS_OPEN,
+        stopLoss=1.2050,
+        tradeData=_model.ProtoOATradeData(
+            symbolId=1, volume=1000, tradeSide=_model.ProtoOATradeSide.SELL),
+    )
+    broker = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[position]))
+    broker._last_bid = 1.2000
+    broker._ask_bar = None
+
+    asyncio.run(broker.execute_exit(_envelope(ExitIntent(
+        pine_id="Exit", from_entry="S", symbol="EURUSD", side="buy", qty=10.0,
+        trail_offset=0.002))))
+
+    assert len(broker.sent) == 1
+    assert broker.sent[0].stopLoss == pytest.approx(1.2050)
+    assert broker.sent[0].trailingStopLoss is True
+
+
 def __test_amend_bracket_clear_of_a_bare_position_is_an_idempotent_noop__():
     """``INVALID_REQUEST: Nothing to amend.`` on a clear must not raise.
 
@@ -2629,6 +3053,46 @@ def __test_amend_bracket_clear_of_a_bare_position_is_an_idempotent_noop__():
     ))
     amends = [r for r in broker.sent if isinstance(r, _oa.ProtoOAAmendPositionSLTPReq)]
     assert len(amends) == 1
+
+
+def __test_amend_bracket_clear_of_a_stale_trailing_flag_without_a_stop__():
+    """An empty amend removes the stop but leaves the venue's trailing flag
+    ``True``: a flag without a stop protects nothing. A clear of such a
+    position confirms it bare (or removes its take-profit) with the plain
+    empty amend instead of refusing for want of a stop to disable."""
+    def position(**held):
+        return _model.ProtoOAPosition(
+            positionId=3,
+            positionStatus=_model.ProtoOAPositionStatus.POSITION_STATUS_OPEN,
+            trailingStopLoss=True,
+            tradeData=_model.ProtoOATradeData(
+                symbolId=1, volume=1000, tradeSide=_model.ProtoOATradeSide.BUY),
+            **held,
+        )
+
+    bare = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(position=[position()]))
+    reject = ExchangeOrderRejectedError("cTrader rejected the order: Nothing to amend.")
+    reject.__cause__ = CTraderProtocolError("INVALID_REQUEST", "Nothing to amend.")
+    bare._raise_on_dispatch = reject
+    assert asyncio.run(bare.amend_bracket(
+        "EURUSD", "3", side="sell", tp_price=None, sl_price=None,
+        trail_offset=None, qty=1.0, coid="coid-clear-stale-flag",
+    )) is None
+    amends = [r for r in bare.sent if isinstance(r, _oa.ProtoOAAmendPositionSLTPReq)]
+    assert len(amends) == 1
+    assert not amends[0].HasField("trailingStopLoss")
+
+    with_tp = _FakeBroker(reconcile=_oa.ProtoOAReconcileRes(
+        position=[position(takeProfit=1.3)]))
+    assert asyncio.run(with_tp.amend_bracket(
+        "EURUSD", "3", side="sell", tp_price=None, sl_price=None,
+        trail_offset=None, qty=1.0, coid="coid-clear-stale-flag-tp",
+    )) is None
+    amends = [r for r in with_tp.sent if isinstance(r, _oa.ProtoOAAmendPositionSLTPReq)]
+    assert len(amends) == 1
+    set_fields = {f.name for f, _ in amends[0].ListFields()}
+    assert set_fields.isdisjoint({"stopLoss", "takeProfit", "trailingStopLoss"})
+    assert with_tp._is_bare(3)
 
 
 class _FirstAmendNothingToAmendBroker(_FakeBroker):

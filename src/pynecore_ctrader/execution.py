@@ -682,19 +682,21 @@ class _ExecutionMixin(_ProtectionMixin, ABC):
         intent = envelope.intent
         assert isinstance(intent, ExitIntent)
         rules = await self._get_symbol_rules(intent.symbol)
-        position_id = await self._find_open_position_id(intent.symbol)
-        if position_id is None:
+        position = await self._find_open_position(intent.symbol)
+        if position is None:
             raise ExchangeOrderRejectedError(
                 f"cTrader execute_exit: no open position for symbol "
                 f"{intent.symbol!r} (from_entry={intent.from_entry!r})"
             )
+        position_id = position.positionId
 
         req = OpenApiMessages.ProtoOAAmendPositionSLTPReq(
             ctidTraderAccountId=self._live_account_id,
             positionId=position_id,
         )
         self._apply_bracket_levels(
-            req, side=intent.side, sl_price=intent.sl_price,
+            req, stop_price=self._bracket_stop(
+                position, intent.side, intent.sl_price, intent.trail_offset, rules),
             tp_price=intent.tp_price, trail_offset=intent.trail_offset,
             rules=rules,
         )
@@ -723,32 +725,61 @@ class _ExecutionMixin(_ProtectionMixin, ABC):
             )
         return self._build_bracket_legs(intent, envelope, position_id, rules)
 
+    def _bracket_stop(
+            self, position: OpenApiModelMessages.ProtoOAPosition, side: str,
+            sl_price: float | None, trail_offset: float | None, rules: _SymbolRules,
+    ) -> float | None:
+        """The absolute stop a NETTING bracket write on ``position`` sends.
+
+        An explicit ``sl_price`` anchors the (possibly trailing) stop; a
+        trail-only exit (``trail_offset`` set, ``sl_price`` None) gets the
+        current-price-derived :meth:`_trailing_anchor`. The anchor never
+        replaces a stop the position holds when that would lose protection:
+        without the exit side's quote there is no anchor, and the write would
+        swap the stop for a trailing flag with no level; an anchor looser than
+        a trailing stop the venue has ratcheted would give back protection
+        already locked in. The held stop then anchors the trail. ``None``
+        only for a position without a stop while the quote is unknown: the
+        write goes out as the bare trailing flag the venue seeds.
+
+        Call it after the snapshot ``position`` comes from: the quote read
+        here is the one the request carries.
+        """
+        if sl_price is not None or trail_offset is None:
+            return sl_price
+        anchor = self._trailing_anchor(side, trail_offset, rules)
+        held = self._stop_held_by(position)
+        if held is not None:
+            held_stop, trailing, _ = held
+            if anchor is None or (
+                    trailing and self._looser_than_held(side, anchor, held_stop, rules)):
+                return held_stop
+        return anchor
+
+    @staticmethod
     def _apply_bracket_levels(
-            self, req, *, side: str,
-            sl_price: float | None, tp_price: float | None,
+            req, *, stop_price: float | None, tp_price: float | None,
             trail_offset: float | None, rules: _SymbolRules,
     ) -> None:
         """Set the SL / TP / trailing fields on a bracket amend request.
 
         Shared by :meth:`execute_exit`, :meth:`modify_exit` and the
         :meth:`amend_bracket` PositionPort primitive. Levels are in Pine units
-        (absolute prices for ``sl_price`` / ``tp_price``, a price distance for
-        ``trail_offset``). An explicit ``sl_price`` anchors the (possibly
-        trailing) stop; a trail-only exit (``trail_offset`` set, ``sl_price``
-        None) gets a current-price-derived anchor so cTrader has an absolute
-        level to trail from.
+        (absolute prices for ``stop_price`` / ``tp_price``, a price distance
+        for ``trail_offset``). ``stop_price`` is the stop the write sends, as
+        the caller resolved it (:meth:`_bracket_stop` on the NETTING paths,
+        :meth:`amend_bracket` itself on a leg): the request carries exactly
+        that level, so a caller that checked it sends what it checked. A
+        trailing write without a stop goes out as the bare trailing flag the
+        venue seeds.
         """
-        if sl_price is not None:
-            req.stopLoss = round_price(sl_price, rules.digits)
-        elif trail_offset is not None:
-            anchor = self._trailing_anchor(side, trail_offset, rules)
-            if anchor is not None:
-                req.stopLoss = anchor
+        if stop_price is not None:
+            req.stopLoss = round_price(stop_price, rules.digits)
         if tp_price is not None:
             req.takeProfit = round_price(tp_price, rules.digits)
         if trail_offset is not None:
             req.trailingStopLoss = True
-        elif sl_price is not None:
+        elif stop_price is not None:
             # cTrader requires a Stop Loss in any request that explicitly
             # changes the trailing flag. A static SL can therefore disable a
             # previously trailing stop atomically; TP-only requests must omit
@@ -770,10 +801,17 @@ class _ExecutionMixin(_ProtectionMixin, ABC):
         tick scaling is needed. cTrader has no activation-delay field, so the
         Pine ``trail_price`` activation level cannot be expressed (the trail is
         live immediately); the exact anchor convention is live-verified on the
-        Pepperstone demo (§9.18). Returns ``None`` when no current price is known
+        Pepperstone demo (§9.18). Under cTrader's default trigger method a
+        long's stop triggers on the bid and a short's on the ask, so the
+        ``'sell'`` anchor is taken from the bid and the ``'buy'`` anchor from
+        the ask: a bid-based short anchor would shrink the distance by the
+        spread. Returns ``None`` when the side's current quote is not known
         yet, leaving a bare ``trailingStopLoss=True`` for the server to seed.
         """
-        ref = self._last_bid
+        if side == 'sell':
+            ref = self._last_bid
+        else:
+            ref = self._ask_bar[3] if self._ask_bar is not None else None
         if ref is None:
             return None
         anchor = (ref - trail_offset if side == 'sell'
@@ -1033,13 +1071,21 @@ class _ExecutionMixin(_ProtectionMixin, ABC):
             trail_offset: float | None,
             qty: float,
             coid: str,
-    ) -> None:
+    ) -> bool | None:
         """Replicate (or, all-None, clear) a protective bracket on ONE leg.
 
         cTrader protection is a single position attribute an amend overwrites
         wholesale, so an all-None amend clears it. A leg that vanished between
         the emulator's leg fetch and this amend surfaces as a ``*_NOT_FOUND``
-        reject — a benign no-op (the bracket is moot). A ``Nothing to amend``
+        reject (or, for a clear, as a position its snapshot no longer lists) —
+        a benign ``False`` return: nothing was written, so the core records no
+        protection on the leg id. A trail-only amend returns ``False`` as well
+        whenever its write cannot establish the requested trailing distance:
+        without a quote for the exit's side it keeps a stop the position
+        already holds (no write), and gives a stopless position the bare
+        trailing flag the venue seeds; an anchor looser than a trailing stop
+        the venue has ratcheted keeps that stop (written beside a changed
+        take-profit, otherwise not written). A ``Nothing to amend``
         answer says the leg already carries exactly the requested protection (the
         core re-sends a co-owner's unchanged level with every merged amend): it is
         a success, and the requested levels are the leg's protection
@@ -1056,26 +1102,55 @@ class _ExecutionMixin(_ProtectionMixin, ABC):
         del qty
         position_id = int(leg_id)
         if tp_price is None and sl_price is None and trail_offset is None:
-            await self._clear_position_bracket(
-                position_id, coid=coid, context="clear bracket",
-            )
-            return
-        if (tp_price is None and sl_price is None and trail_offset is not None
-                and self._last_bid is None
-                and await self._trail_only_position_already_armed(position_id)):
-            # Restart replay can run before the first fresh quote. Rebuilding a
-            # trail-only anchor needs that quote; a bare full-replacement amend
-            # would clear the broker's existing moving stop. The live snapshot
-            # cannot expose the original trailing distance, but it can prove the
-            # owned position still has exactly trail-only protection, so retain
-            # it without a duplicate write until normal quoted operation resumes.
-            return
+            if not await self._clear_position_bracket(
+                    position_id, coid=coid, context="clear bracket",
+            ):
+                return False
+            return None
         rules = await self._get_symbol_rules(symbol)
+        established = True
+        if sl_price is None and trail_offset is not None:
+            held = await self._held_stop(position_id)
+            # Read once, after the snapshot: the quote can move or reset while
+            # the snapshot is in flight, and the stop checked below is the one
+            # the request carries.
+            anchor = self._trailing_anchor(side, trail_offset, rules)
+            stop_price = anchor
+            if held is None:
+                # A bare trailing flag lets the venue seed the stop, at a
+                # distance this write never sent.
+                established = anchor is not None
+            else:
+                held_stop, trailing, held_tp = held
+                tolerance = 0.5 * 10.0 ** -rules.digits
+                if (anchor is None
+                        or (trailing
+                            and self._looser_than_held(side, anchor, held_stop, rules))):
+                    # Without an anchor (before a quote, or a bar boundary
+                    # that reset the side's quote) the write would replace
+                    # the held stop with a trailing flag and no level, and on
+                    # a trailing stop the venue has ratcheted past the anchor
+                    # it would give back protection already locked in. The
+                    # held stop is kept: a changed take-profit of a trailing
+                    # position is written with it, anything else waits. The
+                    # snapshot cannot show the trailing distance, so nothing
+                    # is confirmed: the core writes the leg again on a later
+                    # settle, which goes out as asked once a quote is known
+                    # and the anchor reaches the held stop.
+                    tp_held = (held_tp is None if tp_price is None else (
+                        held_tp is not None
+                        and abs(held_tp - round_price(tp_price, rules.digits)) <= tolerance))
+                    if not trailing or tp_held:
+                        return False
+                    stop_price = held_stop
+                    established = False
+        else:
+            stop_price = sl_price
         req = OpenApiMessages.ProtoOAAmendPositionSLTPReq(
             ctidTraderAccountId=self._live_account_id, positionId=position_id,
         )
         self._apply_bracket_levels(
-            req, side=side, sl_price=sl_price, tp_price=tp_price,
+            req, stop_price=stop_price, tp_price=tp_price,
             trail_offset=trail_offset, rules=rules,
         )
         try:
@@ -1087,8 +1162,9 @@ class _ExecutionMixin(_ProtectionMixin, ABC):
         except ExchangeOrderRejectedError as exc:
             cause = exc.__cause__
             if isinstance(cause, CTraderProtocolError) and is_not_found(cause.error_code):
-                return
+                return False
             raise
+        return None if established else False
 
     async def bracket_matches(
             self, symbol: str, leg_id: str, *,
@@ -1198,14 +1274,16 @@ class _ExecutionMixin(_ProtectionMixin, ABC):
 
     async def _clear_position_bracket(
             self, position_id: int, *, coid: str, context: str,
-    ) -> None:
+    ) -> bool:
         """Clear one position's protection using cTrader's valid sequence.
 
         Pepperstone DEMO retains an omitted trailing flag, rejects explicit
         ``False`` without a Stop Loss, and accepts disabling trailing while the
         current Stop Loss is repeated. Clear therefore disables trailing with
         the authenticated current anchor first, then clears SL/TP in a second
-        amend that omits the trailing field.
+        amend that omits the trailing field. A trailing flag left without a
+        stop (by an earlier empty amend) arms nothing: only the empty amend
+        is sent.
 
         A guarded position stays guarded while the clear runs: each amend is
         recorded as the bot's own write, so neither the intermediate state nor
@@ -1228,6 +1306,10 @@ class _ExecutionMixin(_ProtectionMixin, ABC):
         make the bot's protection empty: the guard keeps the bot's levels, so
         the snapshots that follow judge the removal
         (``_ProtectionMixin._bare_explained_by_own_write``).
+
+        :return: ``False`` when the position is gone (its snapshot no longer
+            lists it, or an amend answers ``*_NOT_FOUND``): nothing was
+            cleared. ``True`` otherwise.
         """
         key = protection_key(position_id)
         guarded = self._protection_guard().known(key)
@@ -1247,17 +1329,13 @@ class _ExecutionMixin(_ProtectionMixin, ABC):
             )
             if position is None:
                 self._release_protection(position_id)
-                return
-            trailing = (
-                    position.HasField("trailingStopLoss") and position.trailingStopLoss
-            )
+                return False
+            # An empty amend leaves the venue's trailing flag set with no stop:
+            # such a flag protects nothing, and the plain empty amend below
+            # clears whatever else the position holds.
+            trailing = self._venue_protection(position).trailing
             requests: list[OpenApiMessages.ProtoOAAmendPositionSLTPReq] = []
             if trailing:
-                if not position.HasField("stopLoss"):
-                    raise CTraderBrokerError(
-                        "cannot disable cTrader trailing protection without an "
-                        f"authenticated Stop Loss on position {position_id}"
-                    )
                 requests.append(OpenApiMessages.ProtoOAAmendPositionSLTPReq(
                     ctidTraderAccountId=self._live_account_id,
                     positionId=position_id,
@@ -1317,27 +1395,64 @@ class _ExecutionMixin(_ProtectionMixin, ABC):
             # without it is not the clear's doing, so the guard keeps the
             # bot's levels and the next snapshots judge the removal.
             self._note_clear_found_bare(position_id)
-            return
+            return True
         if gone or already_bare:
             self._release_protection(position_id)
         if gone:
-            return
+            return False
         self._unguarded_protection.discard(position_id)
         self._mark_bare(position_id)
+        return True
 
-    async def _trail_only_position_already_armed(self, position_id: int) -> bool:
-        """Return whether one live position already carries trail-only protection."""
+    async def _held_stop(self, position_id: int) -> tuple[float, bool, float | None] | None:
+        """The Stop Loss an open position holds, with its trailing flag and take-profit.
+
+        Reads a fresh reconcile snapshot. ``None`` when the position is not
+        open or has no Stop Loss.
+
+        :return: ``(stop, trailing, take_profit)``; ``take_profit`` is ``None``
+            when the position has none.
+        """
         snapshot = await self._reconcile()
-        for position in snapshot.position:
-            if position.positionId != position_id:
-                continue
-            return (
-                    position.HasField('stopLoss')
-                    and position.HasField('trailingStopLoss')
-                    and position.trailingStopLoss
-                    and not position.HasField('takeProfit')
-            )
-        return False
+        position = next(
+            (position for position in snapshot.position
+             if position.positionId == position_id
+             and position.positionStatus
+             == OpenApiModelMessages.ProtoOAPositionStatus.POSITION_STATUS_OPEN),
+            None,
+        )
+        if position is None:
+            return None
+        return self._stop_held_by(position)
+
+    @staticmethod
+    def _stop_held_by(
+            position: OpenApiModelMessages.ProtoOAPosition,
+    ) -> tuple[float, bool, float | None] | None:
+        """The Stop Loss ``position`` holds, with its trailing flag and take-profit.
+
+        :return: ``(stop, trailing, take_profit)``, ``None`` when the position
+            has no Stop Loss; ``take_profit`` is ``None`` when it has none.
+        """
+        if not position.HasField('stopLoss'):
+            return None
+        trailing = position.HasField('trailingStopLoss') and position.trailingStopLoss
+        held_tp = position.takeProfit if position.HasField('takeProfit') else None
+        return position.stopLoss, trailing, held_tp
+
+    @staticmethod
+    def _looser_than_held(
+            side: str, anchor: float, held_stop: float, rules: _SymbolRules,
+    ) -> bool:
+        """Whether a trailing ``anchor`` sits farther from the price than ``held_stop``.
+
+        A ``'sell'`` exit's stop is below the price and a ``'buy'`` exit's
+        above it; levels within half a price step are the same level.
+        """
+        tolerance = 0.5 * 10.0 ** -rules.digits
+        if side == 'sell':
+            return anchor < held_stop - tolerance
+        return anchor > held_stop + tolerance
 
     def _close_settle_entry(self, intent: CloseIntent) -> str | None:
         """The Pine entry the core settles a close's fills against.
@@ -2015,14 +2130,16 @@ class _ExecutionMixin(_ProtectionMixin, ABC):
         intent = new.intent
         assert isinstance(intent, ExitIntent)
         rules = await self._get_symbol_rules(intent.symbol)
-        position_id = await self._find_open_position_id(intent.symbol)
-        if position_id is None:
+        position = await self._find_open_position(intent.symbol)
+        if position is None:
             return await super().modify_exit(old, new)
+        position_id = position.positionId
         req = OpenApiMessages.ProtoOAAmendPositionSLTPReq(
             ctidTraderAccountId=self._live_account_id, positionId=position_id,
         )
         self._apply_bracket_levels(
-            req, side=intent.side, sl_price=intent.sl_price,
+            req, stop_price=self._bracket_stop(
+                position, intent.side, intent.sl_price, intent.trail_offset, rules),
             tp_price=intent.tp_price, trail_offset=intent.trail_offset,
             rules=rules,
         )

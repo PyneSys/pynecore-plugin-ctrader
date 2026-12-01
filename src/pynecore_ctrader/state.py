@@ -5,17 +5,25 @@ on top of :class:`~pynecore_ctrader._base._CTraderBase`:
 
 - :meth:`get_open_orders` and :meth:`get_position` from one
   ``ProtoOAReconcileReq`` snapshot (``fetch_position = NATIVE``),
-- :meth:`get_balance` from the cached ``ProtoOATrader`` record, and
+- :meth:`get_balance` from the cached ``ProtoOATrader`` record,
+- :meth:`_StateMixin.fetch_venue_time` from the OAuth host's HTTP ``Date`` header, and
 - :meth:`get_capabilities` — the static capability declaration.
 
 NETTING accounts hold at most one open position per symbol, so
 :meth:`get_position` returns the single matching row (or ``None``).
 """
+import asyncio
 import logging
+import threading
 from abc import ABC
+from email.utils import parsedate_to_datetime
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from time import monotonic, time as epoch_time
 from typing import TYPE_CHECKING, cast
 
+import httpx
+
+from pynecore.core.broker.clock_guard import CLOCK_SAMPLE_TIMEOUT_S
 from pynecore.core.broker.emulator import aggregate_positions
 from pynecore.core.broker.exceptions import BrokerError, ExchangeConnectionError
 from pynecore.core.broker.models import (
@@ -26,6 +34,7 @@ from pynecore.core.broker.models import (
     OrderStatus,
     OrderType,
     PositionLeg,
+    VenueTime,
 )
 from pynecore.core.broker.store_helpers import ENTRY_KIND_POSITION, ENTRY_KIND_WORKING
 from pynecore.types.strategy import (
@@ -35,7 +44,8 @@ from pynecore.types.strategy import (
 )
 
 from ._base import _CTraderBase
-from .helpers import money_value, parse_protocol_id, round_price, volume_to_units
+from .exceptions import CTraderBrokerError
+from .helpers import OAUTH_ORIGIN, money_value, parse_protocol_id, round_price, volume_to_units
 from .messages import OpenApiMessages_pb2 as OpenApiMessages
 from .messages import OpenApiModelMessages_pb2 as OpenApiModelMessages
 from .protection import _accepted_by_resume
@@ -58,6 +68,35 @@ _ENTRY_KINDS = frozenset({ENTRY_KIND_POSITION, ENTRY_KIND_WORKING})
 #: Seconds before a read of the venue position asks the venue again which
 #: position a held entry's order executed into, while that is not known yet.
 _HELD_ORDER_LINK_RECHECK_S = 5.0
+#: The pooled client of the venue clock read (:meth:`~_StateMixin.fetch_venue_time`),
+#: built by its first read (:func:`_venue_time_client`). Its kept-alive connection
+#: outlasts the back-to-back reads of one measurement, so only the core's
+#: uncounted warm-up read pays the TCP and TLS handshake. The client is safe to
+#: share between threads and keeps no cookies, so every read goes out as bare as
+#: the first.
+_VENUE_TIME_CLIENT: httpx.Client | None = None
+_VENUE_TIME_CLIENT_LOCK = threading.Lock()
+
+
+def _venue_time_client() -> httpx.Client:
+    """Return :data:`_VENUE_TIME_CLIENT`, building it on the first call.
+
+    Building it reads the HTTP environment (proxy, CA bundle), so it is done by
+    the first clock read, not at import: an environment the client cannot use
+    fails that read, not the plugin's import.
+
+    :raises CTraderBrokerError: When the client cannot be built.
+    """
+    global _VENUE_TIME_CLIENT
+    with _VENUE_TIME_CLIENT_LOCK:
+        if _VENUE_TIME_CLIENT is None:
+            try:
+                _VENUE_TIME_CLIENT = httpx.Client(
+                    cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])))
+            except (ImportError, OSError, ValueError) as exc:
+                raise CTraderBrokerError(
+                    f"cTrader venue time client could not be built: {exc!r}") from exc
+        return _VENUE_TIME_CLIENT
 
 
 def _order_details_positions(res: OpenApiMessages.ProtoOAOrderDetailsRes) -> frozenset[int]:
@@ -842,6 +881,50 @@ class _StateMixin(_CTraderBase, ABC):
                 margin_mode='cross',
             )
         return None
+
+    async def fetch_venue_time(self) -> VenueTime:
+        """Read the venue's clock from the ``Date`` header of one ``HEAD /`` on the OAuth host.
+
+        ProtoOA has no server-time request, so the clock read is the HTTP
+        ``Date`` of :data:`~pynecore_ctrader.helpers.OAUTH_ORIGIN`, the host the
+        plugin already depends on for OAuth. HTTP truncates it to the second
+        (``resolution_ms=1000``), so the read proves a bound of seconds, not of a
+        few hundred milliseconds. An origin server must send ``Date`` on every
+        2xx, 3xx and 4xx answer (RFC 9110, section 6.6.1), so any status below
+        500 carries the time. The request carries no credentials and touches
+        neither the socket nor the OAuth session, so it works before the
+        connection is up and with a skewed local clock.
+
+        Called by the core per the
+        :meth:`~BrokerPlugin.fetch_venue_time` contract: one request per call,
+        no retry.
+
+        :return: The venue time, ``resolution_ms=1000``.
+        :raises ExchangeConnectionError: On a transport fault or timeout, or a
+            server error (HTTP 5xx).
+        :raises CTraderBrokerError: When the answer has no ``Date`` header with
+            a time zone, or the HTTP client cannot be built from the
+            environment (an unusable proxy or CA bundle).
+        """
+        url = OAUTH_ORIGIN + '/'
+        client = _venue_time_client()
+        try:
+            res = await asyncio.to_thread(client.head, url, timeout=CLOCK_SAMPLE_TIMEOUT_S)
+        except httpx.RequestError as exc:
+            raise ExchangeConnectionError(f"cTrader HEAD {url} failed: {exc!r}") from exc
+        if res.status_code >= 500:
+            raise ExchangeConnectionError(f"cTrader HEAD {url} answered HTTP {res.status_code}")
+        date = res.headers.get('Date')
+        try:
+            moment = parsedate_to_datetime(date) if date else None
+        except (TypeError, ValueError):
+            moment = None
+        # A naive result means the header named no zone (or ``-0000``): the
+        # time could be any local time, so it proves nothing
+        if moment is None or moment.tzinfo is None:
+            raise CTraderBrokerError(
+                f"cTrader HEAD {url} gave no valid Date header (HTTP {res.status_code}): {date!r}")
+        return VenueTime(server_ms=int(moment.timestamp() * 1000), resolution_ms=1000)
 
     async def get_balance(self) -> dict[str, float]:
         """Return the account balance keyed by its deposit-asset currency.

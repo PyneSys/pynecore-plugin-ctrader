@@ -21,9 +21,12 @@ PROTOBUF_LIVE_HOST = "live.ctraderapi.com"
 #: TCP port for the protobuf API (always TLS).
 PROTOBUF_PORT = 5035
 
-#: OAuth2 endpoints. The same host serves both the demo and live systems.
-AUTH_URI = "https://openapi.ctrader.com/apps/auth"
-TOKEN_URI = "https://openapi.ctrader.com/apps/token"
+#: OAuth2 host. The same host serves both the demo and live systems.
+OAUTH_ORIGIN = "https://openapi.ctrader.com"
+
+#: OAuth2 endpoints.
+AUTH_URI = OAUTH_ORIGIN + "/apps/auth"
+TOKEN_URI = OAUTH_ORIGIN + "/apps/token"
 
 #: Default OAuth scope (the reference library default; covers data and trading).
 DEFAULT_SCOPE = "trading"
