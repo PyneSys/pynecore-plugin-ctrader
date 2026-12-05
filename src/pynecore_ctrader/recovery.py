@@ -1,9 +1,9 @@
 """Persist-first crash recovery + startup-orphan retirement for cTrader.
 
-Runs once inside :meth:`connect`, after the account probe and BEFORE the
+Runs once inside :meth:`_CTraderBase.connect`, after the account probe and BEFORE the
 engine's startup reconcile (which adopts the broker net position). Resolves
 every persist-first dispatch row a crash left pending between the entry
-wire-send and its post-ack confirm — the rows :meth:`execute_entry` now writes
+wire-send and its post-ack confirm — the rows :meth:`_ExecutionMixin.execute_entry` now writes
 BEFORE the wire call, in states ``submitted`` / ``disposition_unknown`` /
 ``server_ref_seen``.
 
@@ -51,14 +51,14 @@ Resolution rules:
   of the persist-first row's ``created_ts_ms`` (the dispatch-start instant) and
   any broker-clock ``submitted_at_ms``, minus a skew margin.
 * **De-dup seed.** A fill recovered from the history seeds the shared
-  :attr:`_seen_deal_ids`, so a reconnect PUSH replay of the same deal is not
+  :attr:`_CTraderBase._seen_deal_ids`, so a reconnect PUSH replay of the same deal is not
   double-applied after the event stream opens.
 """
 import asyncio
 import logging
 from abc import ABC
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import time as epoch_time
 from typing import TYPE_CHECKING, cast
 
@@ -868,11 +868,11 @@ class _RecoveryMixin(_ReconcileMixin, ABC):
     ) -> None:
         """Promote a pending persist-first row to ``confirmed`` from broker truth.
 
-        Mirrors :meth:`_persist_entry`'s ref-mapping for a row whose ack the
+        Mirrors :meth:`~_ExecutionMixin._persist_entry`'s ref-mapping for a row whose ack the
         crash lost: records the broker ``orderId`` / ``positionId`` aliases,
         advances ``filled_qty`` (monotone-clamped into the order's own size) and
         persists the broker-clock ``submitted_at_ms`` since-anchor exactly as
-        :meth:`_persist_entry` does. Without that anchor a still-working
+        :meth:`~_ExecutionMixin._persist_entry` does. Without that anchor a still-working
         LIMIT/STOP row recovered here would later force
         :meth:`_recover_vanished_working_row` onto its fixed-window fallback and
         miss a fill that lands after a longer offline gap.
@@ -941,11 +941,11 @@ class _RecoveryMixin(_ReconcileMixin, ABC):
         but the deal-history read was inconclusive, so the row must stay pending
         for the next reconcile re-entry rather than confirm. Records the
         ``order_id`` / ``position_id`` aliases and mirrors them into
-        ``orders.extras`` exactly as :meth:`_persist_entry` does, but WITHOUT
+        ``orders.extras`` exactly as :meth:`~_ExecutionMixin._persist_entry` does, but WITHOUT
         advancing ``filled_qty`` or leaving the ``submitted`` state.
 
         Without these refs the row carries only its coid, which neither the PUSH
-        identity path (:meth:`_resolve_identity` resolves by ``order_id`` then
+        identity path (:meth:`~_EventStreamMixin._resolve_identity` resolves by ``order_id`` then
         ``position_id``) nor the runtime ``_reconcile_snapshot`` (keyed on
         ``extras['order_id']``) can reverse-map: a fill that lands before the
         next recovery re-entry would then be mis-classified as external activity
@@ -954,7 +954,7 @@ class _RecoveryMixin(_ReconcileMixin, ABC):
         exactly once.
 
         The ``recovered_inconclusive`` marker tells
-        :meth:`_apply_adoption_baseline` to leave this row's cursor alone: the
+        :meth:`~_StateMixin._apply_adoption_baseline` to leave this row's cursor alone: the
         ``order_id`` it records would otherwise match the adoption snapshot's
         ``executedVolume`` (or, once shed from ``order[]``, the adopted-open
         ``position_id``) and silently raise ``filled_qty`` with NO ``dealId``
@@ -1274,10 +1274,12 @@ class _RecoveryMixin(_ReconcileMixin, ABC):
             coid = row.client_order_id
             try:
                 async with asyncio.timeout_at(self._reconcile_pass_deadline):
-                    if live_orders is None:
+                    orders = live_orders
+                    if orders is None:
                         res = await self._reconcile()
-                        live_orders = {o.clientOrderId: o for o in res.order if o.clientOrderId}
-                    order = live_orders.get(coid)
+                        orders = live_orders = {
+                            o.clientOrderId: o for o in res.order if o.clientOrderId}
+                    order = orders.get(coid)
                     if order is None:
                         found = await self._find_order_by_coid(
                             coid, self._recovery_lower_bound_ms(row))
@@ -1818,6 +1820,11 @@ class _RecoveryMixin(_ReconcileMixin, ABC):
         resume the close is accepted instead: the operator accepted the venue
         as it stands.
 
+        The closes of the bot's share reach the engine as close fills at their
+        own prices (:meth:`_release_restart_held_closes`), so the trades the
+        previous process held book the profit the venue realized, not a
+        close-out at their entry price.
+
         ``promoted_coids`` (rows the in-flight recovery just confirmed) are
         skipped: a freshly opened position may not yet be in this snapshot.
         """
@@ -1883,25 +1890,45 @@ class _RecoveryMixin(_ReconcileMixin, ABC):
             # ``_reconcile_snapshot`` deal-history bridge can promote it, so
             # leave it pending for that evidence-gated resolution.
             return False
-        judged_before: list[_PositionDeal] = []
+        judged_before: list[tuple[_PositionDeal, int, str | None]] = []
+        earlier: list[OrderEvent] = []
+        judged: list[OrderEvent] = []
         if position_id is not None and order_id is not None:
+            pid = parse_protocol_id(position_id, field='position_id')
             if _accepted_by_resume(row):
                 self._note_accepted_by_resume(
-                    parse_protocol_id(position_id, field='position_id'),
-                    client_order_id=row.client_order_id, volume=None)
-            elif not await self._judge_orphan_close(row, order_id, position_id):
-                judged_before = self._closes_judged_before_restart(
-                    row, parse_protocol_id(position_id, field='position_id'))
-                if not judged_before:
-                    return False
+                    pid, client_order_id=row.client_order_id, volume=None)
+            else:
+                # The closes an earlier judgment journalled for the row and no
+                # verdict delivered, read before this judgment seeds the deals
+                # it reads into the de-dup set.
+                undelivered = self._undelivered_vanished_closes(pid, row.client_order_id)
+                fresh = await self._judge_orphan_close(row, order_id, position_id)
+                if fresh is None:
+                    judged_before = self._closes_judged_before_restart(row, pid)
+                    if not judged_before:
+                        return False
+                    undelivered = judged_before
+                else:
+                    judged = fresh
+                # A sibling row of the position retired first queued them already.
+                queued = {event.fill_id for event in self._released_close_events}
+                earlier = [
+                    self._recovered_close_event(row, deal, cents, from_entry=label)
+                    for deal, cents, label in undelivered
+                    if str(deal.deal_id) not in queued]
+        deliveries = [*earlier, *judged]
         with self.store_ctx.transaction():
             self.store_ctx.log_event(
                 'startup_orphan_retired', client_order_id=row.client_order_id,
                 exchange_order_id=ref,
                 payload={'state': row.state, 'order_id': order_id,
                          'position_id': position_id,
-                         'judged_before_restart': [deal.deal_id for deal in judged_before]},
+                         'judged_before_restart': [
+                             deal.deal_id for deal, _cents, _label in judged_before],
+                         'close_fills': [event.fill_id for event in deliveries]},
             )
+            self._journal_recovered_deliveries(earlier)
             self.store_ctx.close_order(row.client_order_id)
             # The envelope anchor survives ``close_order``; without this delete
             # the next dispatch of the same Pine intent reuses the stale
@@ -1914,10 +1941,39 @@ class _RecoveryMixin(_ReconcileMixin, ABC):
                 # are retired: no judgment delivers its close fills any more.
                 self.store_ctx.replace_keyed_events(
                     _VANISHED_CLOSE_EVENT, {}, [f'position:{position_id}'])
-        self._seen_deal_ids.update(deal.deal_id for deal in judged_before)
+        self._seen_deal_ids.update(deal.deal_id for deal, _cents, _label in judged_before)
+        self._release_restart_held_closes(row, deliveries)
         return True
 
-    def _closes_judged_before_restart(self, row, position_id: int) -> list[_PositionDeal]:
+    def _release_restart_held_closes(self, row, events: Sequence[OrderEvent]) -> None:
+        """Queue the close fills of a startup orphan's position for the event stream's start.
+
+        The row was retired before the engine's startup adoption read the
+        journal, so the position this process starts with holds the closes:
+        each is delivered flagged
+        :attr:`~OrderEvent.journaled_before_restart`,
+        ahead of the stream's first message, and the engine books it onto the
+        restored trades the venue no longer holds at the close's own price
+        and fee instead of moving the book. Its delivery record
+        (:meth:`~_ReconcileMixin._journal_recovered_deliveries`) was written
+        with the deals' judgment, so a process that stops before the engine
+        takes it leaves it to the next one.
+
+        :param row: The retired row.
+        :param events: Its position's close fills, in execution order.
+        """
+        if not events:
+            return
+        logger.info(
+            "cTrader startup: the position of row %s closed while no process ran; its "
+            "close fill(s) %s are delivered at their own prices", row.client_order_id,
+            [(event.fill_id, event.fill_qty, event.fill_price) for event in events])
+        self._released_close_events.extend(
+            replace(event, journaled_before_restart=True) for event in events)
+
+    def _closes_judged_before_restart(
+            self, row, position_id: int,
+    ) -> list[tuple[_PositionDeal, int, str | None]]:
         """The closes an earlier process judged for a vanished row, when they explain its position.
 
         A judgment of the row's vanished position journals the close fills it
@@ -1928,13 +1984,15 @@ class _RecoveryMixin(_ReconcileMixin, ABC):
         when they took the whole exposure the journal still holds on the
         position, they explain the row's disappearance without a new read:
         the startup recovery retires it before the engine compares the venue
-        with the journal. The engine's startup adoption owns the position
-        size, as for every startup orphan.
+        with the journal, and delivers them as the position's close fills
+        (:meth:`_release_restart_held_closes`). The engine's startup adoption
+        owns the position size, as for every startup orphan.
 
         :param row: The vanished row.
         :param position_id: Its position, absent from the startup snapshot.
-        :return: The judged closing deals; empty when no judgment named the
-            row or its closes do not take the whole exposure.
+        :return: ``(deal, cents, label)`` of each judged close of the bot's
+            share; empty when no judgment named the row or its closes do not
+            take the whole exposure.
         """
         assert self.store_ctx is not None
         closes = self._undelivered_vanished_closes(position_id, row.client_order_id)
@@ -1950,28 +2008,49 @@ class _RecoveryMixin(_ReconcileMixin, ABC):
             "cTrader startup: row %s of vanished position %d is retired from the closes "
             "%s an earlier process judged", row.client_order_id, position_id,
             [deal.deal_id for deal, _cents, _label in closes])
-        return [deal for deal, _cents, _label in closes]
+        return closes
 
-    async def _judge_orphan_close(self, row, order_id, position_id) -> bool:
+    async def _judge_orphan_close(self, row, order_id, position_id) -> list[OrderEvent] | None:
         """Judge who closed an orphan's position, from its deal history.
 
-        The closing deals are seeded into the fill de-dup set, so a PUSH
-        replay of them after the stream opens is not booked again.
+        The closes of the bot's share the verdict books are the close fills
+        the PUSH stream would have delivered: one per deal, under its deal id,
+        at its own price (:meth:`~_ReconcileMixin._recovered_close_event`),
+        whoever closed the position. Their delivery records
+        (:meth:`~_ReconcileMixin._journal_recovered_deliveries`) are written in
+        the transaction that records the deals judged, so a judged close is
+        never left without its fill. The closing deals are seeded into the
+        fill de-dup set, so a PUSH replay of them after the stream opens is
+        not booked again.
 
-        :return: ``False`` when the history could not be read or a closing
-            order not looked up yet: the row stays live.
+        :return: The close fills to deliver, in execution order (empty when
+            the history shows no close of the position, or its closes were
+            judged earlier); ``None`` when the history could not be read or a
+            closing order not looked up yet: the row stays live.
         """
         pid = parse_protocol_id(position_id, field='position_id')
+        oid = parse_protocol_id(order_id, field='order_id')
         bridge = await self._find_fill_deal(
-            parse_protocol_id(order_id, field='order_id'),
-            self._recovery_lower_bound_ms(row), close_position_id=pid,
+            oid, self._recovery_lower_bound_ms(row), close_position_id=pid,
             deadline=self._reconcile_pass_deadline)
         if not bridge.conclusive:
-            return False
-        if bridge.closed_cents > 0:
-            if await self._judge_recovered_closes(
-                    pid, bridge.position_deals, from_entry=row.pine_entry_id,
-                    counted=bridge.deal_ids) is None:
-                return False
-            self._seen_deal_ids.update(bridge.closing_deal_ids)
-        return True
+            return None
+        if bridge.closed_cents <= 0:
+            return []
+        events: list[OrderEvent] = []
+
+        def settle(replay) -> None:
+            for deal, cents in replay.booked:
+                if deal.deal_id in self._seen_deal_ids:
+                    continue
+                events.append(self._recovered_close_event(
+                    row, deal, cents,
+                    from_entry=self._vanished_close_label(pid, deal, row.pine_entry_id)))
+            self._journal_recovered_deliveries(events)
+
+        if await self._judge_recovered_close_deals(
+                pid, bridge.position_deals, from_entry=row.pine_entry_id,
+                counted=bridge.deal_ids, own_orders=(oid,), settle=settle) is None:
+            return None
+        self._seen_deal_ids.update(bridge.closing_deal_ids)
+        return events

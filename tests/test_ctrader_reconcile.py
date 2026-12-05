@@ -6572,7 +6572,9 @@ def __test_vanished_close_judged_before_its_verdict_is_no_startup_alarm__(
     startup recovery retires it from that judgment, whether or not the deal
     history can be read again, so the engine's startup comparison finds the
     journal at the flat venue and reports nothing. The judgment's journal of
-    the close goes with the row."""
+    the close goes with the row, and the close it never delivered reaches the
+    engine once, at the stream's start, as a close the position this process
+    started with holds."""
     monkeypatch.setattr(lib, '_script', SimpleNamespace(initial_capital=1_000_000.0))
     process = __test_helper_vanished_close_judged_before_its_verdict(tmp_path)
     if history == 'unreadable':
@@ -6587,8 +6589,105 @@ def __test_vanished_close_judged_before_its_verdict_is_no_startup_alarm__(
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
     assert _live_coids(process) == []
     assert restarted._position.size == pytest.approx(0.0)
-    assert events == []
+    assert [(e.fill_id, e.from_entry, e.fill_qty, e.journaled_before_restart)
+            for e in events] == [('900', 'long', pytest.approx(volume_to_units(2000)), True)]
     assert process.store_ctx.keyed_events_for_run_id(ctrader_reconcile._VANISHED_CLOSE_EVENT) == {}
+
+
+def __test_a_close_judged_before_its_verdict_reaches_the_restart_once_for_sibling_rows__(
+        tmp_path, monkeypatch):
+    """Position 222 holds two rows of the run (c3 and c4, 10 units each, as a
+    netting account merges pyramided entries); its close deal 900 took both
+    and was judged before the process died. The restart retires both rows
+    from that judgment and delivers the close once, not once per row."""
+    monkeypatch.setattr(lib, '_script', SimpleNamespace(initial_capital=1_000_000.0))
+    half = volume_to_units(1000)
+    broker = _ReconcileBroker(
+        _recon(positions=[_position(position_id=222, volume=2000)]),
+        deal_res=_deal_res(_close_deal(
+            deal_id=900, order_id=111, position_id=222, closed_volume=2000)))
+    _open(tmp_path, broker)
+    for coid in ('c3', 'c4'):
+        _seed_position(broker, coid, position_id=222, qty=half,
+                       extras={'missing_pending_since': 0.0})
+    __test_helper_engine(broker).reconcile()
+    broker._recon = _recon()
+
+    def stop_before_apply(*_args, **_kwargs):
+        raise RuntimeError('process stopped')
+
+    broker._disappearance_tracker()._apply_confirmation = stop_before_apply
+    with pytest.raises(RuntimeError, match='process stopped'):
+        _drive_tracker(broker)
+    assert sorted(_live_coids(broker)) == ['c3', 'c4']
+    process = _next_process(broker)
+    process._wire = _FakeWire(fail=True)
+
+    asyncio.run(process._recover_in_flight_submissions())
+    events = __test_helper_stream_start(process)
+
+    assert _live_coids(process) == []
+    assert [(e.fill_id, e.fill_qty, e.journaled_before_restart) for e in events] == [
+        ('900', pytest.approx(2 * half), True)]
+
+
+@pytest.mark.parametrize('stops', ['before-delivery', 'after-delivery'])
+def __test_a_position_the_venue_closed_while_no_process_ran_books_its_close_price__(
+        tmp_path, monkeypatch, caplog, stops):
+    """Row c3's position 222 (20 units long at 1.1) was open when its process
+    stopped, and its take-profit closed it at 1.2 (deal 900) while no process
+    ran (measured live: ctrader c486 -> c487, two shorts closed by their
+    take-profits during a venue outage, booked at their entry prices). The
+    restart retires the row before the engine adopts the flat venue and
+    delivers the close at the stream's start: the restored trade closes once,
+    at the deal's price, with the profit the venue realized, and is never
+    closed out at its entry price. A restart that stopped before its engine
+    took the close leaves it to the next process, which delivers it from its
+    record; once taken, no later process delivers it again."""
+    monkeypatch.setattr(lib, '_script', SimpleNamespace(initial_capital=1_000_000.0))
+    qty = volume_to_units(2000)
+    broker = _ReconcileBroker(
+        _recon(positions=[_position(position_id=222, volume=2000)]),
+        deal_res=_deal_res(
+            _deal(deal_id=910, order_id=111, position_id=222, filled_volume=2000),
+            _close_deal(deal_id=900, order_id=777, position_id=222, closed_volume=2000,
+                        price=1.2)))
+    reports: list = []
+    broker.quarantine_sink = lambda reason, context, *, kind: reports.append(context)
+    _open(tmp_path, broker)
+    _seed_position(broker, 'c3', position_id=222, qty=qty)
+    __test_helper_engine(broker).reconcile()
+    broker._recon = _recon()
+    process = _next_process(broker)
+    restarted = __test_helper_engine(process)
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(process._recover_in_flight_submissions())
+        restarted.reconcile()
+        if stops == 'before-delivery':
+            process = _next_process(process)
+            restarted = __test_helper_engine(process)
+            restarted.reconcile()
+        delivered = __test_helper_stream_start(process)
+        __test_helper_book(restarted, delivered)
+        restarted.reconcile()
+
+    assert [(e.fill_id, e.from_entry, e.fill_qty, e.fill_price, e.journaled_before_restart)
+            for e in delivered] == [
+        ('900', 'long', pytest.approx(qty), pytest.approx(1.2), True)]
+    assert _live_coids(process) == []
+    assert restarted._position.size == pytest.approx(0.0)
+    assert [(trade.entry_id, trade.exit_price, trade.profit)
+            for trade in restarted._position.closed_trades] == [
+        ('long', pytest.approx(1.2), pytest.approx(qty * (1.2 - 1.1)))]
+    assert not any('closed out at their entry prices' in r.getMessage()
+                   for r in caplog.records)
+    assert process.store_ctx.fill_delivered('900')
+    assert process._settle_deliveries() == []
+    assert process.store_ctx.keyed_events_for_run_id(_FILL_DELIVERY_EVENT) == {}
+    later = _next_process(process)
+    asyncio.run(later._recover_in_flight_submissions())
+    assert __test_helper_stream_start(later) == []
 
 
 def __test_vanished_position_no_judgment_explains_is_a_startup_alarm__(
